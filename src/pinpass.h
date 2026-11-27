@@ -34,6 +34,7 @@ typedef struct {
 typedef struct {
     unsigned char value[2][SECRET_CAP];
     size_t length[2];
+    unsigned char scratch[SECRET_CAP];
     unsigned char wire[WIRE_CAP];
 } Secret;
 

@@ -1,5 +1,6 @@
 #include "ui.h"
 
+#include <cui/cui_edit.h>
 #include <X11/Xatom.h>
 #include <X11/XKBlib.h>
 #include <X11/Xlib.h>
@@ -251,24 +252,15 @@ static void open_compose(Host *h)
         h->compose = xkb_compose_state_new(h->table, XKB_COMPOSE_STATE_NO_FLAGS);
 }
 
-static void delete_character(Secret *secret, int field, bool all)
+static void reset_compose(Host *h)
 {
-    size_t end = secret->length[field], start = end;
-    if (all)
-        start = 0;
-    else if (start)
-        do {
-            --start;
-        } while (start > 0 && (secret->value[field][start] & 0xc0) == 0x80);
-    explicit_bzero(secret->value[field] + start, end - start);
-    secret->length[field] = start;
+    if (h->compose)
+        xkb_compose_state_reset(h->compose);
 }
 
-static void append_symbol(Host *h, Secret *secret, int field, KeySym sym)
+static void insert_symbol(Host *h, Dialog *d, KeySym sym)
 {
-    size_t size = secret->length[field];
-    char *dest = (char *)secret->value[field] + size;
-    size_t available = SECRET_CAP - size;
+    char *dest = (char *)d->secret->scratch;
     if (h->compose) {
         xkb_compose_state_feed(h->compose, (xkb_keysym_t)sym);
         switch (xkb_compose_state_get_status(h->compose)) {
@@ -276,9 +268,10 @@ static void append_symbol(Host *h, Secret *secret, int field, KeySym sym)
             return;
         case XKB_COMPOSE_COMPOSED: {
             int added = xkb_compose_state_get_utf8(h->compose, NULL, 0);
-            if (added > 0 && (size_t)added < available) {
-                xkb_compose_state_get_utf8(h->compose, dest, available);
-                secret->length[field] += (size_t)added;
+            if (added > 0 && (size_t)added <= dialog_insert_capacity(d)) {
+                xkb_compose_state_get_utf8(h->compose, dest, (size_t)added + 1);
+                dialog_insert(d, (size_t)added);
+                explicit_bzero(dest, (size_t)added + 1);
             }
             xkb_compose_state_reset(h->compose);
             return;
@@ -291,11 +284,13 @@ static void append_symbol(Host *h, Secret *secret, int field, KeySym sym)
         }
     }
     uint32_t code = xkb_keysym_to_utf32((xkb_keysym_t)sym);
-    if (code < 32 || (code >= 127 && code < 160) || available < 5)
+    if (code < 32 || (code >= 127 && code < 160))
         return;
-    int added = xkb_keysym_to_utf8((xkb_keysym_t)sym, dest, available);
-    if (added > 0)
-        secret->length[field] += (size_t)added - 1;
+    int added = xkb_keysym_to_utf8((xkb_keysym_t)sym, dest, SECRET_CAP);
+    if (added > 0) {
+        dialog_insert(d, (size_t)added - 1);
+        explicit_bzero(dest, (size_t)added);
+    }
 }
 
 typedef struct {
@@ -339,7 +334,7 @@ static bool paste_text(unsigned char *text, size_t *length, size_t capacity, boo
     return true;
 }
 
-static bool paste_clipboard(Host *h, Secret *secret, int field, Time time)
+static bool paste_clipboard(Host *h, Dialog *d, Time time)
 {
     Display *display = h->display;
     char *names[] = {"CLIPBOARD", "UTF8_STRING", "_PINPASS_PASTE", "INCR"};
@@ -357,8 +352,8 @@ static bool paste_clipboard(Host *h, Secret *secret, int field, Time time)
         return false;
     XConvertSelection(display, request.selection, request.target, request.property, request.window, time);
 
-    size_t offset = secret->length[field], used = 0, capacity = SECRET_CAP - offset - 1;
-    unsigned char *dest = secret->value[field] + offset;
+    size_t used = 0, capacity = dialog_insert_capacity(d);
+    unsigned char *dest = d->secret->scratch;
     double deadline = now() + .25;
     bool incremental = false, complete = false;
     /* Leave normal input queued so typing or Enter immediately after Ctrl+V stays ordered. */
@@ -410,12 +405,51 @@ static bool paste_clipboard(Host *h, Secret *secret, int field, Time time)
         }
     }
     XDestroyWindow(display, request.window);
-    if (!complete || !used || !paste_text(dest, &used, capacity, request.target == XA_STRING)) {
-        explicit_bzero(dest, used);
-        return false;
+    bool pasted = complete && used && paste_text(dest, &used, capacity, request.target == XA_STRING) &&
+                  dialog_insert(d, used);
+    explicit_bzero(dest, used);
+    return pasted;
+}
+
+static bool field_motion(KeySym sym, bool control, FieldMotion *motion)
+{
+    switch (sym) {
+    case XK_Left: case XK_KP_Left: *motion = control ? WORD_LEFT : CHAR_LEFT; return true;
+    case XK_Right: case XK_KP_Right: *motion = control ? WORD_RIGHT : CHAR_RIGHT; return true;
+    case XK_Home: case XK_KP_Home: *motion = FIELD_START; return true;
+    case XK_End: case XK_KP_End: *motion = FIELD_END; return true;
+    default: return false;
     }
-    secret->length[field] += used;
-    return true;
+}
+
+static void field_keypress(Host *h, Dialog *d, const XKeyEvent *key, KeySym sym)
+{
+    bool control = (key->state & ControlMask) != 0;
+    bool shift = (key->state & ShiftMask) != 0;
+    FieldMotion motion;
+    if (control && (sym == XK_a || sym == XK_A)) {
+        reset_compose(h);
+        dialog_select_all(d);
+    } else if (field_motion(sym, control, &motion)) {
+        reset_compose(h);
+        dialog_move(d, motion, shift);
+    } else if ((control && (sym == XK_v || sym == XK_V)) ||
+               (shift && (sym == XK_Insert || sym == XK_KP_Insert))) {
+        reset_compose(h);
+        if (paste_clipboard(h, d, key->time))
+            d->caret_since = now();
+    } else if (control && (sym == XK_u || sym == XK_U)) {
+        reset_compose(h);
+        dialog_clear(d);
+    } else if (sym == XK_BackSpace || (!shift && (sym == XK_Delete || sym == XK_KP_Delete))) {
+        reset_compose(h);
+        if (sym == XK_BackSpace)
+            dialog_delete(d, control ? WORD_LEFT : CHAR_LEFT);
+        else
+            dialog_delete(d, control ? WORD_RIGHT : CHAR_RIGHT);
+    } else if (!(key->state & (ControlMask | Mod4Mask))) {
+        insert_symbol(h, d, sym);
+    }
 }
 
 static bool keypress(Host *h, Dialog *d, const XKeyEvent *key, Result *result)
@@ -429,8 +463,7 @@ static bool keypress(Host *h, Dialog *d, const XKeyEvent *key, Result *result)
         return true;
     }
     if (sym == XK_Tab || sym == XK_ISO_Left_Tab) {
-        if (h->compose)
-            xkb_compose_state_reset(h->compose);
+        reset_compose(h);
         dialog_tab(d, (key->state & ShiftMask) || sym == XK_ISO_Left_Tab);
     } else if (sym == XK_Prior || sym == XK_Next) {
         d->scroll.y = fmaxf(0, d->scroll.y + d->detail_height * (sym == XK_Prior ? -.9f : .9f));
@@ -441,23 +474,7 @@ static bool keypress(Host *h, Dialog *d, const XKeyEvent *key, Result *result)
         }
         return dialog_activate(d, d->focus, result);
     } else if (d->secret && d->focus < CANCEL_BUTTON) {
-        bool control = (key->state & ControlMask) != 0;
-        if (control && (sym == XK_v || sym == XK_V)) {
-            if (h->compose)
-                xkb_compose_state_reset(h->compose);
-            if (paste_clipboard(h, d->secret, d->focus, key->time)) {
-                d->mismatch = false;
-                d->caret_since = now();
-            }
-        } else if (sym == XK_BackSpace || (control && (sym == XK_u || sym == XK_U))) {
-            if (h->compose)
-                xkb_compose_state_reset(h->compose);
-            delete_character(d->secret, d->focus, sym != XK_BackSpace);
-            d->mismatch = false;
-        } else if (!(key->state & (ControlMask | Mod4Mask))) {
-            append_symbol(h, d->secret, d->focus, sym);
-            d->mismatch = false;
-        }
+        field_keypress(h, d, key, sym);
     }
     if (sym == XK_Caps_Lock)
         d->caps = !d->caps;

@@ -1,9 +1,12 @@
 #include "ui.h"
 
+#include <cui/cui_edit.h>
 #include <fontconfig/fontconfig.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
+#include <wctype.h>
 
 extern const unsigned char geist[], geist_end[], geist_bold[], geist_bold_end[];
 extern const unsigned char geist_mono[], geist_mono_end[];
@@ -159,6 +162,88 @@ static void body(Dialog *d)
     paragraph(d, d->prompt->error, d->cfg->font_size, d->cfg->error);
 }
 
+static cui_str field_text(const Dialog *d, int index)
+{
+    return (cui_str){(const char *)d->secret->value[index], d->secret->length[index]};
+}
+
+static void selection(const FieldEdit *edit, size_t *start, size_t *end)
+{
+    *start = edit->anchor < edit->cursor ? edit->anchor : edit->cursor;
+    *end = edit->anchor > edit->cursor ? edit->anchor : edit->cursor;
+}
+
+static void mask_run(Dialog *d, const char *mask, size_t columns, bool selected)
+{
+    if (!columns)
+        return;
+    const Config *c = d->cfg;
+    cui_begin_box(d->cui, 0, (cui_box){.background = selected ? c->accent : (cui_color){0}});
+    cui_text_line(d->cui, (cui_str){mask, columns * (sizeof(mask_dot) - 1)}, c->font_size,
+                  selected ? c->accent_text : c->foreground, 0, monospace);
+    cui_end_box(d->cui);
+}
+
+static void caret(Dialog *d, bool visible, bool selected)
+{
+    cui_color color = selected ? d->cfg->accent : d->cfg->foreground;
+    cui_begin_box(d->cui, 0, (cui_box){.width = CARET_WIDTH, .height = ceilf(d->cfg->font_size * 1.15f),
+        .background = visible ? color : (cui_color){0}});
+    cui_end_box(d->cui);
+}
+
+static void field_mask(Dialog *d, int index, bool focused, bool caret_visible)
+{
+    FieldEdit *edit = &d->fields[index];
+    cui_str text = field_text(d, index);
+    size_t columns = 0, cursor = 0, anchor = 0;
+    if (d->cfg->hide_length) {
+        /* Keep caret and selection geometry independent of the secret length. */
+        columns = d->mask_columns < 6 ? d->mask_columns : 6;
+        cursor = columns;
+        anchor = edit->anchor == edit->cursor ? columns : 0;
+    } else {
+        cui_grapheme_iterator it = {text, 0};
+        while (it.offset < text.length && cui_grapheme_iterator_next(&it) != SIZE_MAX) {
+            ++columns;
+            if (it.offset <= edit->cursor)
+                cursor = columns;
+            if (it.offset <= edit->anchor)
+                anchor = columns;
+        }
+        size_t last_page = columns > d->mask_columns ? columns - d->mask_columns : 0;
+        size_t first = edit->first_column < last_page ? edit->first_column : last_page;
+        if (cursor < first)
+            first = cursor;
+        else if (cursor - first > d->mask_columns)
+            first = cursor - d->mask_columns;
+        edit->first_column = first;
+        columns -= first;
+        if (columns > d->mask_columns)
+            columns = d->mask_columns;
+        cursor -= first;
+        anchor = anchor < first ? 0 : anchor - first;
+        if (anchor > columns)
+            anchor = columns;
+    }
+    char mask[MAX_MASK_COLUMNS * (sizeof(mask_dot) - 1)];
+    for (size_t i = 0; i < columns; ++i)
+        memcpy(mask + i * (sizeof(mask_dot) - 1), mask_dot, sizeof(mask_dot) - 1);
+    if (!focused) {
+        mask_run(d, mask, columns, false);
+        return;
+    }
+    size_t start = cursor < anchor ? cursor : anchor;
+    size_t end = cursor > anchor ? cursor : anchor;
+    mask_run(d, mask, start, false);
+    if (cursor == start)
+        caret(d, caret_visible, start != end);
+    mask_run(d, mask, end - start, true);
+    if (cursor != start)
+        caret(d, caret_visible, true);
+    mask_run(d, mask, columns - end, false);
+}
+
 static void field(Dialog *d, int index, const char *label, double now)
 {
     const Config *c = d->cfg;
@@ -180,40 +265,25 @@ static void field(Dialog *d, int index, const char *label, double now)
         cui_focus(ui, id);
     cui_begin_box(ui, id, (cui_box){
         .width = -1, .height = fmaxf(42, c->font_size * 1.9f), .radius = c->radius,
-        .padding = FIELD_PADDING, .gap = CARET_GAP, .align_y = CUI_ALIGN_CENTER, .row = true, .clip = true,
+        .padding = FIELD_PADDING, .align_y = CUI_ALIGN_CENTER, .row = true, .clip = true,
         .border_width = focused ? 2 : 1,
         .border = focused ? c->accent : blend(c->background, c->border, .67f),
         .background = blend(c->background, c->foreground, .065f),
     });
-    /* Submit mask glyphs only and keep space for the caret in the viewport. */
-    size_t length = d->secret->length[index];
-    size_t count = 0;
-    if (length) {
-        if (c->hide_length)
-            count = d->mask_columns < 6 ? d->mask_columns : 6;
-        else {
-            for (size_t i = 0; i < length && count < d->mask_columns; ++i)
-                count += (d->secret->value[index][i] & 0xc0) != 0x80;
-        }
-    }
-    if (count) {
-        const size_t dot_bytes = sizeof(mask_dot) - 1;
-        char mask[MAX_MASK_COLUMNS * (sizeof(mask_dot) - 1)];
-        for (size_t i = 0; i < count; ++i)
-            memcpy(mask + i * dot_bytes, mask_dot, dot_bytes);
-        cui_text_line(ui, (cui_str){mask, count * dot_bytes}, c->font_size, c->foreground, 0, monospace);
-    }
     bool caret_visible = false;
     if (focused) {
         double tick = floor((now - d->caret_since) * 2);
         caret_visible = fmod(tick, 2) == 0;
         d->caret_deadline = d->caret_since + (tick + 1) * .5;
     }
-    cui_begin_box(ui, 0, (cui_box){.width = CARET_WIDTH, .height = ceilf(c->font_size * 1.15f),
-        .background = caret_visible ? c->foreground : (cui_color){0}});
-    cui_end_box(ui);
-    if (!length)
+    if (d->secret->length[index])
+        field_mask(d, index, focused, caret_visible);
+    else {
+        caret(d, caret_visible, false);
+        cui_begin_box(ui, 0, (cui_box){.width = CARET_GAP});
+        cui_end_box(ui);
         cui_text_line(ui, cui_string("Type passphrase"), c->font_size, c->muted, 0, (cui_text_style){0});
+    }
     cui_end_box(ui);
     cui_end_box(ui);
 }
@@ -390,6 +460,7 @@ bool dialog_activate(Dialog *d, int control, Result *result)
     else if (d->prompt->mode == UNLOCK && *d->prompt->repeat && !same_secret(d->secret)) {
         explicit_bzero(d->secret->value[1], d->secret->length[1]);
         d->secret->length[1] = 0;
+        d->fields[REPEAT_FIELD] = (FieldEdit){0};
         d->focus = REPEAT_FIELD;
         d->mismatch = true;
         return false;
@@ -417,4 +488,128 @@ void dialog_tab(Dialog *d, bool backwards)
             d->focus = options[(i + (backwards ? count - 1 : 1)) % count];
             return;
         }
+}
+
+static size_t space_width(cui_str text, size_t offset)
+{
+    wchar_t scalar;
+    mbstate_t state = {0};
+    size_t width = mbrtowc(&scalar, text.data + offset, text.length - offset, &state);
+    if (width == (size_t)-1 || width == (size_t)-2 || !width)
+        return 0;
+    return iswspace(scalar) || scalar == 0xa0 || scalar == 0x2007 || scalar == 0x202f ? width : 0;
+}
+
+static size_t word_position(cui_str text, size_t cursor, bool backwards)
+{
+    if (backwards) {
+        while (cursor) {
+            size_t prev = cursor - 1;
+            while (((unsigned char)text.data[prev] & 0xc0) == 0x80)
+                --prev;
+            if (!space_width(text, prev))
+                break;
+            cursor = prev;
+        }
+        return cui_word_previous(text, cursor);
+    }
+    for (size_t width; cursor < text.length && (width = space_width(text, cursor));)
+        cursor += width;
+    return cui_word_next(text, cursor);
+}
+
+static size_t on_grapheme(cui_str text, size_t position, bool backwards)
+{
+    if (!position || position == text.length || cui_grapheme_boundary(text, position))
+        return position;
+    return backwards ? cui_grapheme_previous(text, position) : cui_grapheme_next(text, position);
+}
+
+static size_t field_position(const Dialog *d, size_t cursor, FieldMotion motion)
+{
+    cui_str text = field_text(d, d->focus);
+    switch (motion) {
+    case FIELD_START: return 0;
+    case FIELD_END: return text.length;
+    case CHAR_LEFT: return cui_grapheme_previous(text, cursor);
+    case CHAR_RIGHT: return cui_grapheme_next(text, cursor);
+    case WORD_LEFT: return on_grapheme(text, word_position(text, cursor, true), true);
+    case WORD_RIGHT: return on_grapheme(text, word_position(text, cursor, false), false);
+    }
+    return cursor;
+}
+
+void dialog_select_all(Dialog *d)
+{
+    d->fields[d->focus].anchor = 0;
+    d->fields[d->focus].cursor = d->secret->length[d->focus];
+}
+
+void dialog_move(Dialog *d, FieldMotion motion, bool extend)
+{
+    FieldEdit *edit = &d->fields[d->focus];
+    size_t start, end;
+    selection(edit, &start, &end);
+    if (!extend && start != end && (motion == CHAR_LEFT || motion == CHAR_RIGHT))
+        edit->cursor = motion == CHAR_LEFT ? start : end;
+    else
+        edit->cursor = field_position(d, edit->cursor, motion);
+    if (!extend)
+        edit->anchor = edit->cursor;
+}
+
+static void replace_range(Dialog *d, size_t start, size_t end, size_t size)
+{
+    Secret *secret = d->secret;
+    unsigned char *text = secret->value[d->focus];
+    size_t old_length = secret->length[d->focus];
+    size_t length = old_length - (end - start) + size;
+    memmove(text + start + size, text + end, old_length - end);
+    memcpy(text + start, secret->scratch, size);
+    /* Clear the old tail, including any duplicate bytes left by memmove. */
+    if (length < old_length)
+        explicit_bzero(text + length, old_length - length);
+    secret->length[d->focus] = length;
+    FieldEdit *edit = &d->fields[d->focus];
+    edit->anchor = edit->cursor = on_grapheme(field_text(d, d->focus), start + size, false);
+    if (!length)
+        edit->first_column = 0;
+    d->mismatch = false;
+}
+
+size_t dialog_insert_capacity(const Dialog *d)
+{
+    size_t start, end;
+    selection(&d->fields[d->focus], &start, &end);
+    return SECRET_CAP - 1 - (d->secret->length[d->focus] - (end - start));
+}
+
+bool dialog_insert(Dialog *d, size_t size)
+{
+    if (!size || size > dialog_insert_capacity(d))
+        return false;
+    size_t start, end;
+    selection(&d->fields[d->focus], &start, &end);
+    replace_range(d, start, end, size);
+    return true;
+}
+
+void dialog_delete(Dialog *d, FieldMotion motion)
+{
+    size_t start, end;
+    selection(&d->fields[d->focus], &start, &end);
+    if (start == end) {
+        size_t target = field_position(d, start, motion);
+        if (target < start)
+            start = target;
+        else
+            end = target;
+    }
+    if (start != end)
+        replace_range(d, start, end, 0);
+}
+
+void dialog_clear(Dialog *d)
+{
+    replace_range(d, 0, d->secret->length[d->focus], 0);
 }

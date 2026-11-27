@@ -3,7 +3,7 @@
 Pinpass is a small X11 pinentry for GnuPG, written in C11 with [CUI](https://github.com/mattmezza/cui). It opens on demand for operations such as signing a Git commit, uses the current Xresources palette, and exits when GnuPG closes the connection.
 
 <p>
-  <img src="media/unlock.png" alt="Pinpass unlock prompt with an empty, focused passphrase field" width="440">
+  <img src="media/unlock.png" alt="Pinpass unlock prompt with part of a masked sample passphrase selected" width="440">
   <img src="media/confirm.png" alt="Pinpass confirmation prompt with Cancel and Allow actions" width="440">
 </p>
 
@@ -31,7 +31,9 @@ sudo make clean install
 
 GnuPG controls its own caching policy, so an already cached passphrase can skip the prompt. To switch back, restore the previous `pinentry-program` line or remove it and reload gpg-agent. If an agent started in another session is using stale display information, run `gpg-connect-agent updatestartuptty /bye` from the active X11 session.
 
-The passphrase field is ready for typing as soon as the prompt opens. **Ctrl+V** pastes single-line text from the X11 clipboard, **Ctrl+U** clears the active field, **Enter** submits, and **Esc** cancels. **Tab** cycles through controls. Long descriptions scroll with the mouse wheel or **Page Up** and **Page Down**. For a two-button confirmation, focus starts on Cancel unless the caller explicitly selects Confirm.
+The passphrase field is ready for typing as soon as the prompt opens. **Left/Right** move by character, **Ctrl+Left/Right** move by word, and **Home/End** move to the ends of the field. Hold **Shift** with a movement key to select, or press **Ctrl+A** to select all. Typing or pasting replaces the selection. **Backspace/Delete** erase in either direction, **Ctrl+Backspace/Delete** erase by word, and **Ctrl+U** clears the field. **Ctrl+V** or **Shift+Insert** pastes single-line text from the X11 clipboard.
+
+**Enter** submits, **Esc** cancels, and **Tab** cycles through controls. Long descriptions scroll with the mouse wheel or **Page Up** and **Page Down**. For a two-button confirmation, focus starts on Cancel unless the caller explicitly selects Confirm.
 
 ## Configure
 

@@ -89,6 +89,55 @@ def get_data(helper):
     return result
 
 
+def editing(helper):
+    helper.stdin.write(b"GETPIN\n")
+    focused_window(helper)
+    type_text("replace me")
+    key("ctrl+a")
+    type_text("abc")
+    key("Home", "Right", "Delete")
+    type_text("X")
+    key("End", "shift+Left", "Left", "shift+End", "BackSpace", "Return")
+    assert get_data(helper) == b"aX"
+
+    helper.stdin.write(b"GETPIN\n")
+    focused_window(helper)
+    type_text("left middle right")
+    key("ctrl+Left", "ctrl+Left", "ctrl+shift+Right")
+    with clipboard(b"center"):
+        key("shift+Insert", "End", "ctrl+BackSpace", "Home", "ctrl+Delete")
+        type_text("LEFT")
+        key("Return")
+        assert get_data(helper) == b"LEFT center "
+
+    helper.stdin.write(b"GETPIN\n")
+    focused_window(helper)
+    with clipboard("Ae\u0301👩‍💻B".encode()):
+        key("ctrl+v", "Left", "BackSpace", "Left", "Delete")
+        type_text("X")
+        key("Return")
+        assert get_data(helper) == b"AXB"
+
+    helper.stdin.write(b"GETPIN\n")
+    focused_window(helper)
+    with clipboard(b"a" * 8191):
+        key("ctrl+v", "shift+Left")
+        type_text("X")
+        key("Return")
+        assert get_data(helper) == b"a" * 8190 + b"X"
+
+    helper.stdin.write(b"GETPIN\n")
+    focused_window(helper)
+    type_text("keep replace")
+    key("ctrl+shift+Left")
+    with clipboard(b"wrong\nline"):
+        key("ctrl+v", "ctrl+c", "ctrl+x")
+        assert run("xclip", "-selection", "clipboard", "-out").stdout == b"wrong\nline"
+        type_text("new")
+        key("Return")
+        assert get_data(helper) == b"keep new"
+
+
 def protocol():
     with subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, bufsize=0) as helper:
@@ -123,6 +172,7 @@ def protocol():
                 type_text("prefix ")
                 key("ctrl+v", "Return")
                 assert (entered := get_data(helper)) == expected, (len(text), entered[:50])
+        editing(helper)
         send(helper, b"RESET")
         send(helper, b"SETREPEAT Repeat")
         helper.stdin.write(b"GETPIN\n")
@@ -131,10 +181,11 @@ def protocol():
         key("Return")
         type_text("wrong")
         key("Return")
+        type_text("replace me")
         with clipboard(b"match me"):
-            key("ctrl+v", "Return")
-        assert line(helper) == b"S PIN_REPEATED"
-        assert get_data(helper) == b"match me"
+            key("ctrl+a", "ctrl+v", "Return")
+            assert line(helper) == b"S PIN_REPEATED"
+            assert get_data(helper) == b"match me"
         send(helper, b"SETNOTOK Deny")
         helper.stdin.write(b"CONFIRM\n")
         focused_window(helper)
