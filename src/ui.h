@@ -20,6 +20,8 @@ typedef struct {
     cui_scroll_state scroll;
     cui_theme theme;
     int width, height, focus;
+    size_t mask_columns;
+    double caret_since, caret_deadline;
     float detail_height;
     bool caps, mismatch;
 } Dialog;

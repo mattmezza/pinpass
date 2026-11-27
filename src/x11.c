@@ -1,5 +1,6 @@
 #include "ui.h"
 
+#include <X11/Xatom.h>
 #include <X11/XKBlib.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -297,6 +298,126 @@ static void append_symbol(Host *h, Secret *secret, int field, KeySym sym)
         secret->length[field] += (size_t)added - 1;
 }
 
+typedef struct {
+    Window window;
+    Atom selection, target, property;
+} ClipboardRequest;
+
+static Bool clipboard_event(Display *display, XEvent *event, XPointer data)
+{
+    (void)display;
+    const ClipboardRequest *request = (const ClipboardRequest *)data;
+    if (event->type == SelectionNotify)
+        return event->xselection.requestor == request->window &&
+               event->xselection.selection == request->selection &&
+               event->xselection.target == request->target;
+    return event->type == PropertyNotify && event->xproperty.window == request->window &&
+           event->xproperty.atom == request->property && event->xproperty.state == PropertyNewValue;
+}
+
+static bool paste_text(unsigned char *text, size_t *length, size_t capacity, bool latin1)
+{
+    size_t extra = 0;
+    for (size_t i = 0; i < *length; ++i) {
+        unsigned char byte = text[i];
+        if (byte < 32 || byte == 127 || (latin1 && byte > 127 && byte < 160) ||
+            (!latin1 && byte == 0xc2 && i + 1 < *length && text[i + 1] < 0xa0))
+            return false;
+        extra += latin1 && byte >= 0xa0;
+    }
+    if (!latin1)
+        return cui_edit_valid_utf8((cui_str){(const char *)text, *length});
+    if (extra > capacity - *length)
+        return false;
+    for (size_t from = *length, to = *length + extra; extra && from;) {
+        unsigned char byte = text[--from];
+        text[--to] = byte < 0xa0 ? byte : 0x80 | (byte & 0x3f);
+        if (byte >= 0xa0)
+            text[--to] = 0xc0 | (byte >> 6);
+    }
+    *length += extra;
+    return true;
+}
+
+static bool paste_clipboard(Host *h, Secret *secret, int field, Time time)
+{
+    Display *display = h->display;
+    char *names[] = {"CLIPBOARD", "UTF8_STRING", "_PINPASS_PASTE", "INCR"};
+    Atom atoms[4];
+    if (!XInternAtoms(display, names, 4, False, atoms))
+        return false;
+    XSetWindowAttributes attrs = {.event_mask = PropertyChangeMask};
+    /* Each request has its own window, so a late owner cannot write to a later paste. */
+    ClipboardRequest request = {
+        .window = XCreateWindow(display, h->window, 0, 0, 1, 1, 0, 0, InputOnly,
+                                CopyFromParent, CWEventMask, &attrs),
+        .selection = atoms[0], .target = atoms[1], .property = atoms[2],
+    };
+    if (!request.window)
+        return false;
+    XConvertSelection(display, request.selection, request.target, request.property, request.window, time);
+
+    size_t offset = secret->length[field], used = 0, capacity = SECRET_CAP - offset - 1;
+    unsigned char *dest = secret->value[field] + offset;
+    double deadline = now() + .25;
+    bool incremental = false, complete = false;
+    /* Leave normal input queued so typing or Enter immediately after Ctrl+V stays ordered. */
+    for (double remaining; (remaining = deadline - now()) > 0;) {
+        XEvent event;
+        if (!XCheckIfEvent(display, &event, clipboard_event, (XPointer)&request)) {
+            struct pollfd fd = {.fd = ConnectionNumber(display), .events = POLLIN};
+            int ready = poll(&fd, 1, (int)ceil(remaining * 1000));
+            if ((ready > 0 && (fd.revents & POLLIN)) || (ready < 0 && errno == EINTR))
+                continue;
+            break;
+        }
+        bool initial = event.type == SelectionNotify;
+        if (initial && event.xselection.property == None && request.target != XA_STRING) {
+            request.target = XA_STRING;
+            XConvertSelection(display, request.selection, request.target, request.property, request.window, time);
+            continue;
+        }
+        if (initial && event.xselection.property != request.property)
+            break;
+        if (!initial && !incremental)
+            continue;
+
+        Atom type;
+        int format;
+        unsigned long count, unread;
+        unsigned char *data = NULL;
+        long words = (long)(capacity - used + 3) / 4;
+        int status = XGetWindowProperty(display, request.window, request.property, 0, words ? words : 1,
+                                        True, AnyPropertyType, &type, &format, &count, &unread, &data);
+        if (status != Success)
+            break;
+        bool header = initial && type == atoms[3] && format == 32 && !unread &&
+                      (count == 0 || (count == 1 && *(const unsigned long *)data <= capacity));
+        bool chunk = type == request.target && format == 8 && !unread && count <= capacity - used;
+        if (chunk && count) {
+            memcpy(dest + used, data, count);
+            used += count;
+        }
+        if (data) {
+            explicit_bzero(data, count * (format == 32 ? sizeof(long) : (size_t)format / 8));
+            XFree(data);
+        }
+        if (header)
+            incremental = true;
+        else if (!chunk || initial || !count) {
+            complete = chunk;
+            break;
+        }
+    }
+    XDestroyWindow(display, request.window);
+    if (!complete || !used || !paste_text(dest, &used, capacity, request.target == XA_STRING)) {
+        explicit_bzero(dest, used);
+        return false;
+    }
+    secret->length[field] += used;
+    return true;
+}
+
 static bool keypress(Host *h, Dialog *d, const XKeyEvent *key, Result *result)
 {
     KeySym sym = NoSymbol;
@@ -320,7 +441,15 @@ static bool keypress(Host *h, Dialog *d, const XKeyEvent *key, Result *result)
         }
         return dialog_activate(d, d->focus, result);
     } else if (d->secret && d->focus < CANCEL_BUTTON) {
-        if (sym == XK_BackSpace || ((key->state & ControlMask) && (sym == XK_u || sym == XK_U))) {
+        bool control = (key->state & ControlMask) != 0;
+        if (control && (sym == XK_v || sym == XK_V)) {
+            if (h->compose)
+                xkb_compose_state_reset(h->compose);
+            if (paste_clipboard(h, d->secret, d->focus, key->time)) {
+                d->mismatch = false;
+                d->caret_since = now();
+            }
+        } else if (sym == XK_BackSpace || (control && (sym == XK_u || sym == XK_U))) {
             if (h->compose)
                 xkb_compose_state_reset(h->compose);
             delete_character(d->secret, d->focus, sym != XK_BackSpace);
@@ -371,37 +500,47 @@ static bool usable_focus(const Host *h)
 
 static Result event_loop(Host *h, Dialog *d, int peer, int timeout)
 {
-    double expires = now() + timeout;
+    d->caret_since = now();
+    double expires = d->caret_since + timeout;
     Result result = UNAVAILABLE;
     for (;;) {
-        if (timeout && now() >= expires)
+        double current = now();
+        if (timeout && current >= expires)
             return TIMEOUT;
-        if (dialog_draw(d, now(), &result))
+        if (dialog_draw(d, current, &result))
             return result;
         copy_frame(h, d);
         while (!XPending(h->display)) {
-            double remaining = expires - now();
-            if (timeout && remaining <= 0)
+            current = now();
+            double remaining = timeout ? expires - current : INFINITY;
+            if (remaining <= 0)
                 return TIMEOUT;
+            if (d->caret_deadline)
+                remaining = fmin(remaining, d->caret_deadline - current);
+            if (remaining <= 0)
+                break;
             struct pollfd fds[] = {
                 {.fd = ConnectionNumber(h->display), .events = POLLIN},
                 {.fd = peer, .events = 0},
             };
-            int wait = timeout ? (int)ceil(remaining * 1000) : -1;
+            int wait = isfinite(remaining) ? (int)ceil(remaining * 1000) : -1;
             int count = poll(fds, 2, wait);
             if (count < 0 && errno == EINTR)
                 continue;
             if (count == 0)
-                return TIMEOUT;
+                break;
             if (count < 0 || (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)))
                 return DISCONNECTED;
             if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL))
                 return UNAVAILABLE;
         }
+        if (!XPending(h->display))
+            continue;
         XEvent event;
         XNextEvent(h->display, &event);
         if (event.type == KeyPress && !event.xany.send_event && usable_focus(h)) {
-            expires = now() + timeout;
+            d->caret_since = now();
+            expires = d->caret_since + timeout;
             if (keypress(h, d, &event.xkey, &result))
                 return result;
         } else if (event.type == DestroyNotify) {

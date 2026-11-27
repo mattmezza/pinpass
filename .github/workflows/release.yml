@@ -62,7 +62,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-xserver-utils gnupg
+          sudo apt-get install -y --no-install-recommends xvfb xauth xclip xdotool x11-xserver-utils gnupg
           xvfb-run -a -s '-screen 0 1024x768x24 -noreset' \
             python3 tests/integration.py "dist/pinpass-linux-$ARCH"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

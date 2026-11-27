@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from urllib.parse import unquote_to_bytes
 
 BINARY = pathlib.Path(sys.argv[1]).resolve()
@@ -41,6 +42,29 @@ def key(*keys):
 
 def type_text(text):
     run("xdotool", "type", "--clearmodifiers", "--delay", "15", "--", text)
+
+
+@contextmanager
+def clipboard(text):
+    command = ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING"]
+    with subprocess.Popen([*command, "-quiet"],
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as owner:
+        try:
+            owner.stdin.write(text)
+            owner.stdin.close()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                probe = subprocess.run([*command, "-out"],
+                                       capture_output=True, timeout=2)
+                if probe.returncode == 0 and probe.stdout == text:
+                    break
+                time.sleep(0.025)
+            else:
+                raise AssertionError("Clipboard owner did not serve test data")
+            yield
+        finally:
+            owner.terminate()
 
 
 def line(process):
@@ -88,6 +112,17 @@ def protocol():
         key("eacute")
         key("Return")
         assert (entered := get_data(helper)) == "hey % café".encode(), entered
+        for text, expected in (
+            ("café % 🔑".encode(), "prefix café % 🔑".encode()),
+            (b"wrong\nline", b"prefix "),
+            (b"a" * 8192, b"prefix "),
+        ):
+            with clipboard(text):
+                helper.stdin.write(b"GETPIN\n")
+                focused_window(helper)
+                type_text("prefix ")
+                key("ctrl+v", "Return")
+                assert (entered := get_data(helper)) == expected, (len(text), entered[:50])
         send(helper, b"RESET")
         send(helper, b"SETREPEAT Repeat")
         helper.stdin.write(b"GETPIN\n")
@@ -96,8 +131,8 @@ def protocol():
         key("Return")
         type_text("wrong")
         key("Return")
-        type_text("match me")
-        key("Return")
+        with clipboard(b"match me"):
+            key("ctrl+v", "Return")
         assert line(helper) == b"S PIN_REPEATED"
         assert get_data(helper) == b"match me"
         send(helper, b"SETNOTOK Deny")
@@ -114,9 +149,11 @@ def protocol():
         key("Escape")
         assert line(helper).startswith(b"ERR 83886179")
         send(helper, b"SETTIMEOUT 1")
+        started = time.monotonic()
         helper.stdin.write(b"GETPIN\n")
         focused_window(helper)
         assert line(helper).startswith(b"ERR 83886142")
+        assert time.monotonic() - started >= 0.9, "Caret blink shortened the inactivity timeout"
         send(helper, b"BYE")
         assert helper.wait(timeout=5) == 0
 

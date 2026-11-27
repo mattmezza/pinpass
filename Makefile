@@ -3,7 +3,7 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share/pinpass
 PKG_CONFIG ?= pkg-config
-VERSION ?= 0.1.0
+VERSION ?= 0.1.1
 JOBS ?= 4
 
 PACKAGES = x11 xext xrandr freetype2 harfbuzz fontconfig xkbcommon

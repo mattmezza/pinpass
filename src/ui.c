@@ -12,6 +12,8 @@ extern const char info_icon[], info_icon_end[];
 
 static const cui_text_style semibold = {.weight = CUI_TEXT_WEIGHT_SEMIBOLD};
 static const cui_text_style monospace = {.monospace = true};
+static const char mask_dot[] = "•";
+enum { FIELD_PADDING = 12, CARET_WIDTH = 2, CARET_GAP = 3, MAX_MASK_COLUMNS = 512 };
 
 static const char *provided(const char *text, const char *fallback)
 {
@@ -157,7 +159,7 @@ static void body(Dialog *d)
     paragraph(d, d->prompt->error, d->cfg->font_size, d->cfg->error);
 }
 
-static void field(Dialog *d, int index, const char *label)
+static void field(Dialog *d, int index, const char *label, double now)
 {
     const Config *c = d->cfg;
     cui_context *ui = d->cui;
@@ -168,30 +170,50 @@ static void field(Dialog *d, int index, const char *label)
             .color = c->foreground, .text_style = semibold});
     cui_id id = cui_id_from(ui, index ? "repeat-field" : "passphrase-field");
     cui_interaction action = cui_interact(ui, id, CUI_ROLE_TEXTBOX, cui_string(label), false, false, 0);
-    if (action.activated)
+    cui_set_semantic_details(ui, id, (cui_semantic_details){.password = true, .pointer_activatable = true});
+    if (action.activated || (action.pressed && d->focus != index)) {
         d->focus = index;
+        d->caret_since = now;
+    }
+    bool focused = d->focus == index;
+    if (focused && cui_focused(ui) != id)
+        cui_focus(ui, id);
     cui_begin_box(ui, id, (cui_box){
         .width = -1, .height = fmaxf(42, c->font_size * 1.9f), .radius = c->radius,
-        .padding = 12, .align_y = CUI_ALIGN_CENTER, .row = true, .clip = true,
-        .border_width = d->focus == index ? 2 : 1,
-        .border = d->focus == index ? c->accent : blend(c->background, c->border, .67f),
+        .padding = FIELD_PADDING, .gap = CARET_GAP, .align_y = CUI_ALIGN_CENTER, .row = true, .clip = true,
+        .border_width = focused ? 2 : 1,
+        .border = focused ? c->accent : blend(c->background, c->border, .67f),
         .background = blend(c->background, c->foreground, .065f),
     });
-    /* Compose only a capped, masked display. No passphrase bytes enter CUI. */
+    /* Submit mask glyphs only and keep space for the caret in the viewport. */
+    size_t length = d->secret->length[index];
     size_t count = 0;
-    if (d->secret->length[index]) {
+    if (length) {
         if (c->hide_length)
-            count = 6;
+            count = d->mask_columns < 6 ? d->mask_columns : 6;
         else {
-            for (size_t i = 0; i < d->secret->length[index] && count < 16; ++i)
+            for (size_t i = 0; i < length && count < d->mask_columns; ++i)
                 count += (d->secret->value[index][i] & 0xc0) != 0x80;
         }
     }
-    char mask[16 * 3 + 1] = "";
-    for (size_t i = 0; i < count; ++i)
-        memcpy(mask + i * 3, "•", 3);
-    cui_text_ex(ui, cui_string(count ? mask : "Type passphrase"), c->font_size,
-                count ? c->foreground : c->muted, 0, count ? monospace : (cui_text_style){0});
+    if (count) {
+        const size_t dot_bytes = sizeof(mask_dot) - 1;
+        char mask[MAX_MASK_COLUMNS * (sizeof(mask_dot) - 1)];
+        for (size_t i = 0; i < count; ++i)
+            memcpy(mask + i * dot_bytes, mask_dot, dot_bytes);
+        cui_text_line(ui, (cui_str){mask, count * dot_bytes}, c->font_size, c->foreground, 0, monospace);
+    }
+    bool caret_visible = false;
+    if (focused) {
+        double tick = floor((now - d->caret_since) * 2);
+        caret_visible = fmod(tick, 2) == 0;
+        d->caret_deadline = d->caret_since + (tick + 1) * .5;
+    }
+    cui_begin_box(ui, 0, (cui_box){.width = CARET_WIDTH, .height = ceilf(c->font_size * 1.15f),
+        .background = caret_visible ? c->foreground : (cui_color){0}});
+    cui_end_box(ui);
+    if (!length)
+        cui_text_line(ui, cui_string("Type passphrase"), c->font_size, c->muted, 0, (cui_text_style){0});
     cui_end_box(ui);
     cui_end_box(ui);
 }
@@ -202,8 +224,10 @@ static bool button(Dialog *d, int control, const char *label)
     bool primary = control == OK_BUTTON;
     cui_color face = primary ? c->accent : blend(c->background, c->foreground, .075f);
     cui_color fore = primary ? c->accent_text : c->foreground;
-    const char *id = primary ? "ok" : control == NO_BUTTON ? "no" : "cancel";
-    return cui_button_ex(d->cui, cui_id_from(d->cui, id), &d->theme, cui_string(label),
+    cui_id id = cui_id_from(d->cui, primary ? "ok" : control == NO_BUTTON ? "no" : "cancel");
+    if (d->focus == control && cui_focused(d->cui) != id)
+        cui_focus(d->cui, id);
+    return cui_button_ex(d->cui, id, &d->theme, cui_string(label),
         (cui_button_options){
             .variant = CUI_BUTTON_CUSTOM, .height = fmaxf(36, c->font_size * 1.7f),
             .font_size = c->font_size - 1, .label_width = (d->width - 2 * c->padding) / 4.5f,
@@ -227,6 +251,7 @@ static cui_draw_list compose(Dialog *d, int height, double now, Result *result, 
     const Prompt *p = d->prompt;
     if (!cui_begin_frame(ui, d->width, height, now))
         return (cui_draw_list){0};
+    d->caret_deadline = 0;
     cui_begin_box(ui, cui_id_from(ui, "dialog"), (cui_box){
         .width = -1, .height = d->height ? -1 : 0, .padding = c->padding, .gap = 14,
         .radius = c->radius, .border_width = c->border_width, .border = c->border,
@@ -252,9 +277,9 @@ static cui_draw_list compose(Dialog *d, int height, double now, Result *result, 
         }
     }
     if (p->mode == UNLOCK) {
-        field(d, FIELD, provided(p->prompt, "Passphrase"));
+        field(d, FIELD, provided(p->prompt, "Passphrase"), now);
         if (*p->repeat)
-            field(d, REPEAT_FIELD, p->repeat);
+            field(d, REPEAT_FIELD, p->repeat, now);
     }
     cui_begin_box(ui, cui_id_from(ui, "actions"), (cui_box){
         .width = -1, .row = true, .gap = 8, .align_x = CUI_ALIGN_END, .align_y = CUI_ALIGN_CENTER,
@@ -291,6 +316,11 @@ bool dialog_open(Dialog *d, const Config *c, const Prompt *p, Secret *secret, in
     });
     if (!d->cui)
         return false;
+    if (p->mode == UNLOCK) {
+        float width = d->width - 2 * (c->padding + FIELD_PADDING) - CARET_WIDTH - CARET_GAP;
+        float advance = cui_measure_text_ex(d->cui, cui_string(mask_dot), c->font_size, monospace).width;
+        d->mask_columns = (size_t)fminf(MAX_MASK_COLUMNS, fmaxf(0, floorf(width / fmaxf(1, advance))));
+    }
     const char *icon = p->mode == UNLOCK ? lock_icon : p->mode == CONFIRM ? shield_icon : info_icon;
     const char *end = p->mode == UNLOCK ? lock_icon_end : p->mode == CONFIRM ? shield_icon_end : info_icon_end;
     cui_icon_state_init(&d->icon);
@@ -323,8 +353,14 @@ void dialog_close(Dialog *d)
 
 bool dialog_draw(Dialog *d, double now, Result *result)
 {
+    int focus = d->focus;
+    bool mismatch = d->mismatch;
     bool done = false;
     cui_draw_list list = compose(d, d->height, now, result, &done);
+    if (!done && (d->focus != focus || d->mismatch != mismatch)) {
+        d->caret_since = now;
+        list = compose(d, d->height, now, result, &done);
+    }
     if (!cui_software_render(d->renderer, &list, d->cfg->background)) {
         *result = UNAVAILABLE;
         return true;

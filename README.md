@@ -31,7 +31,7 @@ sudo make clean install
 
 GnuPG controls its own caching policy, so an already cached passphrase can skip the prompt. To switch back, restore the previous `pinentry-program` line or remove it and reload gpg-agent. If an agent started in another session is using stale display information, run `gpg-connect-agent updatestartuptty /bye` from the active X11 session.
 
-**Enter** submits, **Esc** cancels, **Tab** cycles through controls, and **Ctrl+U** clears the active passphrase field. Long descriptions scroll with the mouse wheel or **Page Up** and **Page Down**. For a two-button confirmation, focus starts on Cancel unless the caller explicitly selects Confirm.
+The passphrase field is ready for typing as soon as the prompt opens. **Ctrl+V** pastes single-line text from the X11 clipboard, **Ctrl+U** clears the active field, **Enter** submits, and **Esc** cancels. **Tab** cycles through controls. Long descriptions scroll with the mouse wheel or **Page Up** and **Page Down**. For a two-button confirmation, focus starts on Cancel unless the caller explicitly selects Confirm.
 
 ## Configure
 
@@ -57,13 +57,13 @@ Use `--preview=retry`, `--preview=repeat`, `--preview=confirm`, or `--preview=me
 
 ### Privacy and compatibility
 
-The passphrase field displays a fixed mask and grabs the keyboard by default. Pinpass keeps passphrase bytes in locked memory, clears them after use, disables core dumps, and sends the result to gpg-agent over the Assuan pipe. Clipboard integration, external input methods, and external passphrase caches are disabled. Other clients on a shared X11 server can still observe or inject input, so use a trusted X session.
+The passphrase field displays one masked dot per character and grabs the keyboard by default. Set `hide-length=true` in `[interaction]` to display a fixed mask. Pinpass keeps the entered passphrase in locked memory, clears it after use, disables core dumps, and sends the result to gpg-agent over the Assuan pipe. Pasting reads the clipboard on demand and leaves its contents under the source application's control. Pinpass disables copying from the field, external input methods, and external passphrase caches. Other clients on a shared X11 server can still observe or inject input, so use a trusted X session.
 
 Pinpass supports entry, confirmation, messages, cancellation, timeouts, and repeated entry. GnuPG performs passphrase validation and any enforced quality checks. If a display is unavailable, the helper returns a pinentry error. SSH-only sessions can use a separate agent configured for a terminal pinentry. The prompt and protocol are independent of the X11 host code, which leaves room for a Wayland host.
 
 ## Development
 
-`make check` runs Assuan and Git signing tests inside Xvfb with disposable data. Its additional dependencies are Xvfb, xauth, xdotool, xmodmap, Git, and GnuPG.
+`make check` runs Assuan and Git signing tests inside Xvfb with disposable data. Its additional dependencies are Xvfb, xauth, xclip, xdotool, xmodmap, Git, and GnuPG.
 
 From a clean, pushed `main`, run `make release name=v0.1.0` with an authenticated `gh`. This starts a draft release. GitHub Actions builds and tests both static executables before attaching them with their checksums and publishing. Retry a failed draft through the same command from its source commit.
 
