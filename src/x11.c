@@ -60,10 +60,10 @@ static Area monitor(Host *h, Monitor placement, Window parent)
 {
     int screen = DefaultScreen(h->display);
     Area area = {0, 0, DisplayWidth(h->display, screen), DisplayHeight(h->display, screen)};
-    int x = area.width / 2, y = area.height / 2, rx, ry;
+    int x = area.width / 2, y = area.height / 2, rx, ry, wx, wy;
     Window root, child;
     unsigned mask;
-    if (XQueryPointer(h->display, h->root, &root, &child, &rx, &ry, &rx, &ry, &mask)) {
+    if (XQueryPointer(h->display, h->root, &root, &child, &rx, &ry, &wx, &wy, &mask)) {
         x = rx;
         y = ry;
     }
@@ -374,6 +374,8 @@ static Result event_loop(Host *h, Dialog *d, int peer, int timeout)
     double expires = now() + timeout;
     Result result = UNAVAILABLE;
     for (;;) {
+        if (timeout && now() >= expires)
+            return TIMEOUT;
         if (dialog_draw(d, now(), &result))
             return result;
         copy_frame(h, d);
@@ -440,7 +442,7 @@ Result prompt_show(const Prompt *p, Secret *secret, const char *path, int peer)
                     d.caps = (indicators & 1) != 0;
             }
             if (open_window(&h, &d, area))
-                result = event_loop(&h, &d, peer, p->timeout ? p->timeout : cfg.timeout);
+                result = event_loop(&h, &d, peer, p->timeout >= 0 ? p->timeout : cfg.timeout);
         }
     }
     close_host(&h);

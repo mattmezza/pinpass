@@ -70,7 +70,7 @@ int main(int argc, char **argv)
         {"print-config", no_argument, NULL, 'P'},
         {0},
     };
-    Prompt p = {0};
+    Prompt p = {.timeout = -1};
     const char *path = NULL, *kind = "unlock";
     int mode = 0, opt;
     while ((opt = getopt_long(argc, argv, "c:D:t:W:Vh", options, NULL)) != -1) {

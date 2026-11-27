@@ -1,0 +1,107 @@
+name: Release Pinpass
+run-name: Release Pinpass ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.draft.outputs.commit }}
+    steps:
+      - name: Resolve release commit
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          commit=$(gh release view "$TAG" --json isDraft,targetCommitish \
+            --jq 'select(.isDraft) | .targetCommitish')
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Build and verify static executable
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
+            alpine:3.23 sh /src/tools/build-release.sh "$TAG" /out
+      - name: Test Assuan and signing against GnuPG
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-xserver-utils gnupg
+          xvfb-run -a -s '-screen 0 1024x768x24 -noreset' \
+            python3 tests/integration.py "dist/pinpass-linux-$ARCH"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: pinpass-linux-${{ matrix.arch }}
+          path: dist/pinpass-linux-${{ matrix.arch }}*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: pinpass-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Attach and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          draft=$(gh release view "$TAG" --json isDraft,targetCommitish \
+            --jq 'select(.isDraft) | .targetCommitish')
+          test "$draft" = "$COMMIT"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            echo "The release tag already exists." >&2
+            exit 1
+          fi
+          assets=()
+          for arch in x86_64 aarch64; do
+            name="pinpass-linux-$arch"
+            (cd dist && sha256sum -c "$name.sha256")
+            test -s "dist/$name-notices.tar.gz"
+            assets+=("dist/$name" "dist/$name.sha256" "dist/$name-notices.tar.gz")
+          done
+          gh release upload "$TAG" --clobber "${assets[@]}"
+          gh release edit "$TAG" --draft=false
