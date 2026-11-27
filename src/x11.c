@@ -1,0 +1,476 @@
+#include "ui.h"
+
+#include <X11/XKBlib.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/Xrandr.h>
+#include <X11/extensions/shape.h>
+#include <X11/keysym.h>
+#include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
+#include <errno.h>
+#include <locale.h>
+#include <math.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    int x, y, width, height;
+} Area;
+
+typedef struct {
+    Display *display;
+    Window root, window, previous_focus;
+    int previous_revert;
+    bool grabbed;
+    XImage *image;
+    GC gc;
+    struct xkb_context *keys;
+    struct xkb_compose_table *table;
+    struct xkb_compose_state *compose;
+} Host;
+
+static double now(void)
+{
+    struct timespec n;
+    clock_gettime(CLOCK_MONOTONIC, &n);
+    return (double)n.tv_sec + (double)n.tv_nsec / 1e9;
+}
+
+static int tolerate_x_error(Display *display, XErrorEvent *error)
+{
+    (void)display;
+    (void)error;
+    return 0;
+}
+
+static bool window_center(Display *display, Window root, Window window, int *x, int *y)
+{
+    XWindowAttributes attr;
+    Window child;
+    return window > 1 && window != root && XGetWindowAttributes(display, window, &attr) &&
+           XTranslateCoordinates(display, window, root, attr.width / 2, attr.height / 2, x, y, &child);
+}
+
+static Area monitor(Host *h, Monitor placement, Window parent)
+{
+    int screen = DefaultScreen(h->display);
+    Area area = {0, 0, DisplayWidth(h->display, screen), DisplayHeight(h->display, screen)};
+    int x = area.width / 2, y = area.height / 2, rx, ry;
+    Window root, child;
+    unsigned mask;
+    if (XQueryPointer(h->display, h->root, &root, &child, &rx, &ry, &rx, &ry, &mask)) {
+        x = rx;
+        y = ry;
+    }
+    if (placement == MONITOR_ACTIVE &&
+        !window_center(h->display, h->root, parent, &x, &y))
+        window_center(h->display, h->root, h->previous_focus, &x, &y);
+
+    int major = 1, minor = 5;
+    if (!XRRQueryVersion(h->display, &major, &minor) || (major == 1 && minor < 5))
+        return area;
+    int count;
+    XRRMonitorInfo *monitors = XRRGetMonitors(h->display, h->root, True, &count);
+    if (monitors && count > 0) {
+        int selected = 0;
+        for (int i = 0; i < count; ++i) {
+            XRRMonitorInfo *m = &monitors[i];
+            if (m->primary)
+                selected = i;
+            if (placement != MONITOR_PRIMARY && x >= m->x && x < m->x + m->width &&
+                y >= m->y && y < m->y + m->height) {
+                selected = i;
+                break;
+            }
+        }
+        XRRMonitorInfo m = monitors[selected];
+        if (m.width && m.height)
+            area = (Area){m.x, m.y, m.width, m.height};
+    }
+    XRRFreeMonitors(monitors);
+    return area;
+}
+
+static void shape(Host *h, const Dialog *d)
+{
+    int event, error;
+    int radius = d->cfg->radius;
+    if (!radius || !XShapeQueryExtension(h->display, &event, &error))
+        return;
+    if (radius > d->height / 2)
+        radius = d->height / 2;
+    XRectangle rows[129];
+    int count = 0;
+    for (int y = 0; y < radius; ++y) {
+        double distance = radius - y - .5;
+        int inset = (int)floor(radius - sqrt(radius * radius - distance * distance));
+        rows[count++] = (XRectangle){inset, y, d->width - 2 * inset, 1};
+        rows[count++] = (XRectangle){inset, d->height - 1 - y, d->width - 2 * inset, 1};
+    }
+    if (d->height > 2 * radius)
+        rows[count++] = (XRectangle){0, radius, d->width, d->height - 2 * radius};
+    XShapeCombineRectangles(h->display, h->window, ShapeBounding,
+                            0, 0, rows, count, ShapeSet, Unsorted);
+}
+
+static unsigned long color_mask(unsigned char value, unsigned long mask)
+{
+    if (!mask)
+        return 0;
+    unsigned shift = (unsigned)__builtin_ctzl(mask);
+    unsigned long scale = mask >> shift;
+    return ((value * scale + 127) / 255 << shift) & mask;
+}
+
+static void copy_frame(Host *h, Dialog *d)
+{
+    unsigned width, height;
+    const unsigned char *pixels = cui_software_pixels(d->renderer, &width, &height);
+    XImage *image = h->image;
+    if (image->bits_per_pixel == 32 && image->byte_order == LSBFirst &&
+        image->red_mask == 0xff0000 && image->green_mask == 0xff00 && image->blue_mask == 0xff) {
+        for (unsigned y = 0; y < height; ++y) {
+            unsigned char *dst = (unsigned char *)image->data + y * image->bytes_per_line;
+            for (unsigned x = 0; x < width; ++x, pixels += 4, dst += 4) {
+                dst[0] = pixels[2];
+                dst[1] = pixels[1];
+                dst[2] = pixels[0];
+                dst[3] = 0;
+            }
+        }
+    } else {
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x, pixels += 4) {
+                unsigned long pixel = color_mask(pixels[0], image->red_mask) |
+                    color_mask(pixels[1], image->green_mask) | color_mask(pixels[2], image->blue_mask);
+                XPutPixel(image, (int)x, (int)y, pixel);
+            }
+    }
+    XPutImage(h->display, h->window, h->gc, h->image, 0, 0, 0, 0, width, height);
+    XFlush(h->display);
+}
+
+static bool open_window(Host *h, Dialog *d, Area area)
+{
+    int screen = DefaultScreen(h->display);
+    Visual *visual = DefaultVisual(h->display, screen);
+    int depth = DefaultDepth(h->display, screen);
+    XSetWindowAttributes attrs = {
+        .override_redirect = True, .save_under = True,
+        .event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask |
+            PointerMotionMask | StructureNotifyMask | FocusChangeMask | LeaveWindowMask,
+    };
+    h->window = XCreateWindow(h->display, h->root,
+        area.x + (area.width - d->width) / 2, area.y + (area.height - d->height) / 2,
+        (unsigned)d->width, (unsigned)d->height, 0, depth, InputOutput, visual,
+        CWOverrideRedirect | CWSaveUnder | CWEventMask, &attrs);
+    if (!h->window)
+        return false;
+    XClassHint hint = {.res_name = "pinpass", .res_class = "Pinpass"};
+    XSetClassHint(h->display, h->window, &hint);
+    const char *title = dialog_title(d->prompt);
+    XStoreName(h->display, h->window, title);
+    XChangeProperty(h->display, h->window, XInternAtom(h->display, "_NET_WM_NAME", False),
+                    XInternAtom(h->display, "UTF8_STRING", False), 8, PropModeReplace,
+                    (const unsigned char *)title, (int)strlen(title));
+    if (d->prompt->parent)
+        XSetTransientForHint(h->display, h->window, d->prompt->parent);
+    h->gc = XCreateGC(h->display, h->window, 0, NULL);
+    h->image = XCreateImage(h->display, visual, (unsigned)depth, ZPixmap, 0, NULL,
+                            (unsigned)d->width, (unsigned)d->height, 32, 0);
+    if (!(h->gc && h->image))
+        return false;
+    h->image->data = calloc((size_t)h->image->bytes_per_line, (size_t)d->height);
+    if (!h->image->data)
+        return false;
+    shape(h, d);
+    XMapRaised(h->display, h->window);
+    if (d->cfg->grab || d->prompt->force_grab) {
+        for (int i = 0; i < 12; ++i) {
+            int status = XGrabKeyboard(h->display, h->window, False, GrabModeAsync,
+                                       GrabModeAsync, CurrentTime);
+            if (status == GrabSuccess) {
+                h->grabbed = true;
+                break;
+            }
+            if (status != AlreadyGrabbed && status != GrabNotViewable)
+                break;
+            struct timespec wait = {.tv_nsec = 10000000};
+            nanosleep(&wait, NULL);
+        }
+        if (!h->grabbed)
+            return false;
+    }
+    XSetInputFocus(h->display, h->window, RevertToParent, CurrentTime);
+    XFlush(h->display);
+    return true;
+}
+
+static void close_host(Host *h)
+{
+    if (h->compose) {
+        xkb_compose_state_reset(h->compose);
+        xkb_compose_state_unref(h->compose);
+    }
+    xkb_compose_table_unref(h->table);
+    xkb_context_unref(h->keys);
+    if (!h->display)
+        return;
+    Window focus;
+    int revert;
+    if (h->window) {
+        XGetInputFocus(h->display, &focus, &revert);
+        if (focus == h->window)
+            XSetInputFocus(h->display, h->previous_focus, h->previous_revert, CurrentTime);
+    }
+    if (h->grabbed)
+        XUngrabKeyboard(h->display, CurrentTime);
+    if (h->image)
+        XDestroyImage(h->image);
+    if (h->gc)
+        XFreeGC(h->display, h->gc);
+    if (h->window)
+        XDestroyWindow(h->display, h->window);
+    XCloseDisplay(h->display);
+}
+
+static void open_compose(Host *h)
+{
+    h->keys = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!h->keys)
+        return;
+    const char *locale = setlocale(LC_CTYPE, NULL);
+    h->table = xkb_compose_table_new_from_locale(h->keys, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (h->table)
+        h->compose = xkb_compose_state_new(h->table, XKB_COMPOSE_STATE_NO_FLAGS);
+}
+
+static void delete_character(Secret *secret, int field, bool all)
+{
+    size_t end = secret->length[field], start = end;
+    if (all)
+        start = 0;
+    else if (start)
+        do {
+            --start;
+        } while (start > 0 && (secret->value[field][start] & 0xc0) == 0x80);
+    explicit_bzero(secret->value[field] + start, end - start);
+    secret->length[field] = start;
+}
+
+static void append_symbol(Host *h, Secret *secret, int field, KeySym sym)
+{
+    size_t size = secret->length[field];
+    char *dest = (char *)secret->value[field] + size;
+    size_t available = SECRET_CAP - size;
+    if (h->compose) {
+        xkb_compose_state_feed(h->compose, (xkb_keysym_t)sym);
+        switch (xkb_compose_state_get_status(h->compose)) {
+        case XKB_COMPOSE_COMPOSING:
+            return;
+        case XKB_COMPOSE_COMPOSED: {
+            int added = xkb_compose_state_get_utf8(h->compose, NULL, 0);
+            if (added > 0 && (size_t)added < available) {
+                xkb_compose_state_get_utf8(h->compose, dest, available);
+                secret->length[field] += (size_t)added;
+            }
+            xkb_compose_state_reset(h->compose);
+            return;
+        }
+        case XKB_COMPOSE_CANCELLED:
+            xkb_compose_state_reset(h->compose);
+            return;
+        case XKB_COMPOSE_NOTHING:
+            break;
+        }
+    }
+    uint32_t code = xkb_keysym_to_utf32((xkb_keysym_t)sym);
+    if (code < 32 || (code >= 127 && code < 160) || available < 5)
+        return;
+    int added = xkb_keysym_to_utf8((xkb_keysym_t)sym, dest, available);
+    if (added > 0)
+        secret->length[field] += (size_t)added - 1;
+}
+
+static bool keypress(Host *h, Dialog *d, const XKeyEvent *key, Result *result)
+{
+    KeySym sym = NoSymbol;
+    unsigned consumed;
+    XkbLookupKeySym(h->display, key->keycode, key->state, &consumed, &sym);
+    d->caps = (key->state & LockMask) != 0;
+    if (sym == XK_Escape) {
+        *result = d->prompt->mode == MESSAGE ? ACCEPT : CANCEL;
+        return true;
+    }
+    if (sym == XK_Tab || sym == XK_ISO_Left_Tab) {
+        if (h->compose)
+            xkb_compose_state_reset(h->compose);
+        dialog_tab(d, (key->state & ShiftMask) || sym == XK_ISO_Left_Tab);
+    } else if (sym == XK_Prior || sym == XK_Next) {
+        d->scroll.y = fmaxf(0, d->scroll.y + d->detail_height * (sym == XK_Prior ? -.9f : .9f));
+    } else if (sym == XK_Return || sym == XK_KP_Enter || (d->focus >= CANCEL_BUTTON && sym == XK_space)) {
+        if (h->compose && xkb_compose_state_get_status(h->compose) == XKB_COMPOSE_COMPOSING) {
+            xkb_compose_state_reset(h->compose);
+            return false;
+        }
+        return dialog_activate(d, d->focus, result);
+    } else if (d->secret && d->focus < CANCEL_BUTTON) {
+        if (sym == XK_BackSpace || ((key->state & ControlMask) && (sym == XK_u || sym == XK_U))) {
+            if (h->compose)
+                xkb_compose_state_reset(h->compose);
+            delete_character(d->secret, d->focus, sym != XK_BackSpace);
+            d->mismatch = false;
+        } else if (!(key->state & (ControlMask | Mod4Mask))) {
+            append_symbol(h, d->secret, d->focus, sym);
+            d->mismatch = false;
+        }
+    }
+    if (sym == XK_Caps_Lock)
+        d->caps = !d->caps;
+    return false;
+}
+
+static void pointer_event(Dialog *d, const XEvent *event)
+{
+    cui_event e = {0};
+    if (event->type == MotionNotify) {
+        e.type = CUI_EVENT_POINTER_MOVE;
+        e.x = event->xmotion.x;
+        e.y = event->xmotion.y;
+    } else if (event->type == LeaveNotify) {
+        e.type = CUI_EVENT_POINTER_LEAVE;
+    } else {
+        e.x = event->xbutton.x;
+        e.y = event->xbutton.y;
+        if (event->xbutton.button == Button1)
+            e.type = event->type == ButtonPress ? CUI_EVENT_POINTER_DOWN : CUI_EVENT_POINTER_UP;
+        else if (event->type == ButtonPress &&
+                 (event->xbutton.button == Button4 || event->xbutton.button == Button5)) {
+            e.type = CUI_EVENT_SCROLL;
+            e.dy = event->xbutton.button == Button4 ? -1 : 1;
+        } else
+            return;
+    }
+    cui_queue_event(d->cui, e);
+}
+
+static bool usable_focus(const Host *h)
+{
+    if (h->grabbed)
+        return true;
+    Window focus;
+    int revert;
+    XGetInputFocus(h->display, &focus, &revert);
+    return focus == h->window;
+}
+
+static Result event_loop(Host *h, Dialog *d, int peer, int timeout)
+{
+    double expires = now() + timeout;
+    Result result = UNAVAILABLE;
+    for (;;) {
+        if (dialog_draw(d, now(), &result))
+            return result;
+        copy_frame(h, d);
+        while (!XPending(h->display)) {
+            double remaining = expires - now();
+            if (timeout && remaining <= 0)
+                return TIMEOUT;
+            struct pollfd fds[] = {
+                {.fd = ConnectionNumber(h->display), .events = POLLIN},
+                {.fd = peer, .events = 0},
+            };
+            int wait = timeout ? (int)ceil(remaining * 1000) : -1;
+            int count = poll(fds, 2, wait);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count == 0)
+                return TIMEOUT;
+            if (count < 0 || (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)))
+                return DISCONNECTED;
+            if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL))
+                return UNAVAILABLE;
+        }
+        XEvent event;
+        XNextEvent(h->display, &event);
+        if (event.type == KeyPress && !event.xany.send_event && usable_focus(h)) {
+            expires = now() + timeout;
+            if (keypress(h, d, &event.xkey, &result))
+                return result;
+        } else if (event.type == DestroyNotify) {
+            h->window = 0;
+            return CANCEL;
+        } else if (event.type == UnmapNotify || (event.type == FocusOut && !usable_focus(h))) {
+            return CANCEL;
+        } else if (!event.xany.send_event &&
+                   (event.type == ButtonPress || event.type == ButtonRelease ||
+                    event.type == MotionNotify || event.type == LeaveNotify)) {
+            if (event.type == ButtonPress)
+                expires = now() + timeout;
+            pointer_event(d, &event);
+        } else if (event.type == MappingNotify) {
+            XRefreshKeyboardMapping(&event.xmapping);
+        }
+    }
+}
+
+Result prompt_show(const Prompt *p, Secret *secret, const char *path, int peer)
+{
+    Host h = {.display = XOpenDisplay(*p->display ? p->display : NULL)};
+    if (!h.display)
+        return UNAVAILABLE;
+    int (*old_errors)(Display *, XErrorEvent *) = XSetErrorHandler(tolerate_x_error);
+    h.root = DefaultRootWindow(h.display);
+    XGetInputFocus(h.display, &h.previous_focus, &h.previous_revert);
+    Config cfg;
+    Result result = UNAVAILABLE;
+    Dialog d = {0};
+    if (config_load(&cfg, XResourceManagerString(h.display), path, false)) {
+        Area area = monitor(&h, cfg.monitor, p->parent);
+        if (dialog_open(&d, &cfg, p, secret, area.width - 24, area.height - 24)) {
+            if (secret) {
+                open_compose(&h);
+                unsigned indicators;
+                if (XkbGetIndicatorState(h.display, XkbUseCoreKbd, &indicators) == Success)
+                    d.caps = (indicators & 1) != 0;
+            }
+            if (open_window(&h, &d, area))
+                result = event_loop(&h, &d, peer, p->timeout ? p->timeout : cfg.timeout);
+        }
+    }
+    close_host(&h);
+    XSetErrorHandler(old_errors);
+    dialog_close(&d);
+    return result;
+}
+
+int prompt_diagnostics(const char *display_name, const char *path, bool graphical)
+{
+    Display *display = XOpenDisplay(*display_name ? display_name : NULL);
+    Config config;
+    bool valid = config_load(&config, display ? XResourceManagerString(display) : NULL, path, true);
+    if (display)
+        XCloseDisplay(display);
+    char normal_path[4096];
+    if (!path && config_path(normal_path, sizeof(normal_path)))
+        path = normal_path;
+    char text[TEXT_CAP];
+    snprintf(text, sizeof(text), "X11 %s\nConfig %s\n%.400s\nFont %.120s · %.120s\nKeyboard grab %s",
+             display ? "available" : "unavailable", valid ? "valid" : "invalid",
+             path ? path : "using defaults", config.font, config.mono_font,
+             config.grab ? "enabled" : "disabled");
+    if (graphical && display) {
+        Prompt p = {.mode = MESSAGE, .title = "Pinpass diagnostics"};
+        strcpy(p.display, display_name);
+        strcpy(p.description, text);
+        if (prompt_show(&p, NULL, path, -1) == UNAVAILABLE)
+            return 1;
+    } else
+        puts(text);
+    return valid && display ? 0 : 1;
+}
