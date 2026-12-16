@@ -41,6 +41,8 @@ The shipped [config.ini](config.ini) lists every default. Copy it to `${XDG_CONF
 
 The precedence is built-in defaults, global Xresources, `mwm.*`, `pinpass.*`, then INI values. Pinpass follows the mwm foreground, background, selection, and outline colors. The `pinpass.accent`, `pinpass.accentText`, and `pinpass.cornerRadius` resources override the shared palette. Geist and Geist Mono are embedded. Custom fonts can use Fontconfig patterns or absolute paths.
 
+Pinpass reads the current X11 session DPI when each prompt opens. It uses `Xft/DPI` from XSETTINGS, then `Xft.dpi` from Xresources, and defaults to 96 DPI. Window and font sizes are configured in logical pixels at 96 DPI. At 144 DPI the prompt scales to 150%, with its size constrained by the selected monitor. `pinpass --doctor` reports the session DPI and scale.
+
 ### Launch and scripts
 
 Add these entries to your Launch config. The same workflows are available from the shell with `launch workflow "Pinpass preview..."` and `launch workflow "Pinpass diagnostics..."`. [Launch](https://github.com/mattmezza/launch)

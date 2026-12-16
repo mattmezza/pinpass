@@ -29,12 +29,12 @@ typedef struct {
     FieldEdit fields[2];
     size_t mask_columns;
     double caret_since, caret_deadline;
-    float detail_height;
+    float scale, detail_height;
     bool caps, mismatch;
 } Dialog;
 
 bool dialog_open(Dialog *, const Config *, const Prompt *, Secret *,
-                 int max_width, int max_height);
+                 float scale, int max_width, int max_height);
 void dialog_close(Dialog *);
 bool dialog_draw(Dialog *, double now, Result *);
 bool dialog_activate(Dialog *, int control, Result *);

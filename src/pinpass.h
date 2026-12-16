@@ -14,6 +14,7 @@ typedef enum { ACCEPT, CANCEL, REJECT, TIMEOUT, UNAVAILABLE, DISCONNECTED } Resu
 
 typedef struct {
     int width, padding, radius, border_width, font_size, title_size, timeout;
+    double xft_dpi;
     bool grab, hide_length;
     Monitor monitor;
     char font[256], mono_font[256];

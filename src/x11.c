@@ -50,6 +50,89 @@ static int tolerate_x_error(Display *display, XErrorEvent *error)
     return 0;
 }
 
+enum { BASE_DPI = 96 };
+
+static uint32_t settings_uint(const unsigned char *data, unsigned bytes, bool little_endian)
+{
+    uint32_t value = 0;
+    for (unsigned i = 0; i < bytes; ++i)
+        value = (value << 8) | data[little_endian ? bytes - i - 1 : i];
+    return value;
+}
+
+static double settings_dpi(const unsigned char *data, size_t size)
+{
+    if (size < 12 || (data[0] != LSBFirst && data[0] != MSBFirst))
+        return 0;
+    bool little_endian = data[0] == LSBFirst;
+    uint32_t count = settings_uint(data + 8, 4, little_endian);
+    const unsigned char *end = data + size;
+    data += 12;
+    double dpi = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (end - data < 12)
+            return 0;
+        unsigned type = data[0];
+        size_t length = settings_uint(data + 2, 2, little_endian);
+        size_t header = 8 + ((length + 3) & ~(size_t)3);
+        if (header > (size_t)(end - data) - 4)
+            return 0;
+        bool is_dpi = type == 0 && length == sizeof "Xft/DPI" - 1 &&
+            !memcmp(data + 4, "Xft/DPI", length);
+        data += header;
+        switch (type) {
+        case 0: /* Integer */
+            if (is_dpi)
+                dpi = settings_uint(data, 4, little_endian) / 1024.0;
+            data += 4;
+            break;
+        case 1: /* String */
+            length = settings_uint(data, 4, little_endian);
+            data += 4;
+            if (length > (size_t)(end - data))
+                return 0;
+            length = (length + 3) & ~(size_t)3;
+            if (length > (size_t)(end - data))
+                return 0;
+            data += length;
+            break;
+        case 2: /* Color */
+            if (end - data < 8)
+                return 0;
+            data += 8;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return dpi;
+}
+
+static double session_dpi(Display *display, double xft_dpi)
+{
+    char name[32];
+    snprintf(name, sizeof(name), "_XSETTINGS_S%d", DefaultScreen(display));
+    Atom selection = XInternAtom(display, name, True);
+    Atom property = XInternAtom(display, "_XSETTINGS_SETTINGS", True);
+    Window owner = selection != None ? XGetSelectionOwner(display, selection) : None;
+    double dpi = 0;
+    if (owner != None && property != None) {
+        Atom type;
+        int format;
+        unsigned long size, remaining;
+        unsigned char *data = NULL;
+        if (XGetWindowProperty(display, owner, property, 0, 65536, False, property,
+                               &type, &format, &size, &remaining, &data) == Success &&
+            type == property && format == 8 && data && !remaining)
+            dpi = settings_dpi(data, size);
+        if (data)
+            XFree(data);
+    }
+    if (dpi < 48 || dpi > 768)
+        dpi = xft_dpi;
+    return dpi >= 48 && dpi <= 768 ? dpi : BASE_DPI;
+}
+
 static bool window_center(Display *display, Window root, Window window, int *x, int *y)
 {
     XWindowAttributes attr;
@@ -101,12 +184,12 @@ static Area monitor(Host *h, Monitor placement, Window parent)
 static void shape(Host *h, const Dialog *d)
 {
     int event, error;
-    int radius = d->cfg->radius;
+    int radius = (int)fminf(roundf(d->theme.radius), fminf(d->width, d->height) / 2);
     if (!radius || !XShapeQueryExtension(h->display, &event, &error))
         return;
-    if (radius > d->height / 2)
-        radius = d->height / 2;
-    XRectangle rows[129];
+    XRectangle *rows = malloc((2 * (size_t)radius + 1) * sizeof(*rows));
+    if (!rows)
+        return;
     int count = 0;
     for (int y = 0; y < radius; ++y) {
         double distance = radius - y - .5;
@@ -118,6 +201,7 @@ static void shape(Host *h, const Dialog *d)
         rows[count++] = (XRectangle){0, radius, d->width, d->height - 2 * radius};
     XShapeCombineRectangles(h->display, h->window, ShapeBounding,
                             0, 0, rows, count, ShapeSet, Unsorted);
+    free(rows);
 }
 
 static unsigned long color_mask(unsigned char value, unsigned long mask)
@@ -590,7 +674,8 @@ Result prompt_show(const Prompt *p, Secret *secret, const char *path, int peer)
     Dialog d = {0};
     if (config_load(&cfg, XResourceManagerString(h.display), path, false)) {
         Area area = monitor(&h, cfg.monitor, p->parent);
-        if (dialog_open(&d, &cfg, p, secret, area.width - 24, area.height - 24)) {
+        float scale = (float)(session_dpi(h.display, cfg.xft_dpi) / BASE_DPI);
+        if (dialog_open(&d, &cfg, p, secret, scale, area.width - 24, area.height - 24)) {
             if (secret) {
                 open_compose(&h);
                 unsigned indicators;
@@ -612,14 +697,20 @@ int prompt_diagnostics(const char *display_name, const char *path, bool graphica
     Display *display = XOpenDisplay(*display_name ? display_name : NULL);
     Config config;
     bool valid = config_load(&config, display ? XResourceManagerString(display) : NULL, path, true);
-    if (display)
+    double dpi = BASE_DPI;
+    if (display) {
+        int (*old_errors)(Display *, XErrorEvent *) = XSetErrorHandler(tolerate_x_error);
+        dpi = session_dpi(display, config.xft_dpi);
         XCloseDisplay(display);
+        XSetErrorHandler(old_errors);
+    }
     char normal_path[4096];
     if (!path && config_path(normal_path, sizeof(normal_path)))
         path = normal_path;
     char text[TEXT_CAP];
-    snprintf(text, sizeof(text), "X11 %s\nConfig %s\n%.400s\nFont %.120s · %.120s\nKeyboard grab %s",
-             display ? "available" : "unavailable", valid ? "valid" : "invalid",
+    snprintf(text, sizeof(text), "X11 %s\nSession DPI %.6g (%.6g%%)\nConfig %s\n%.400s\n"
+             "Font %.120s · %.120s\nKeyboard grab %s",
+             display ? "available" : "unavailable", dpi, dpi * 100 / BASE_DPI, valid ? "valid" : "invalid",
              path ? path : "using defaults", config.font, config.mono_font,
              config.grab ? "enabled" : "disabled");
     if (graphical && display) {

@@ -162,6 +162,22 @@ static void resource(Config *cfg, XrmDatabase db, const Setting *setting,
         assign(cfg, setting, value.addr);
 }
 
+static double resource_dpi(XrmDatabase db)
+{
+    XrmValue value;
+    char *type;
+    if (!XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &type, &value) ||
+        strcmp(type, "String") || !value.size || value.addr[value.size - 1])
+        return 0;
+    char *end;
+    double dpi = strtod(value.addr, &end);
+    if (end == value.addr)
+        return 0;
+    while (isspace((unsigned char)*end))
+        ++end;
+    return *end ? 0 : dpi;
+}
+
 bool config_path(char *path, size_t size)
 {
     const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
@@ -189,6 +205,7 @@ bool config_load(Config *cfg, const char *resources, const char *path, bool stri
         XrmInitialize();
         XrmDatabase db = XrmGetStringDatabase(resources);
         if (db) {
+            cfg->xft_dpi = resource_dpi(db);
             for (size_t i = 0; i < sizeof(settings) / sizeof(*settings); ++i) {
                 const Setting *setting = &settings[i];
                 /* A separate instance name lets Xrm resolve global color wildcards. */
