@@ -67,7 +67,7 @@ Pinpass supports entry, confirmation, messages, cancellation, timeouts, and repe
 
 ## Development
 
-`make check` runs Assuan and Git signing tests inside Xvfb with disposable data. Its additional dependencies are Xvfb, xauth, xclip, xdotool, xmodmap, Git, and GnuPG.
+`make check` runs DPI scaling, Assuan, and Git signing tests inside Xvfb with disposable data. Its additional dependencies are Xvfb, xauth, xclip, xdotool, xmodmap, xrdb, Git, and GnuPG.
 
 From a clean, pushed `main`, run `make release name=v0.1.0` with an authenticated `gh`. This starts a draft release. GitHub Actions builds and tests both static executables before attaching them with their checksums and publishing. Retry a failed draft through the same command from its source commit.
 

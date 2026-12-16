@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the real X11 prompt with disposable Assuan and Git signing data."""
+import ctypes
 import os
 import pathlib
 import select
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,7 @@ def run(*args, **kwargs):
                           stderr=subprocess.PIPE, timeout=20, **kwargs)
 
 
-def focused_window(process, previous_height=0):
+def focused_geometry(process, previous_height=0):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -29,11 +31,15 @@ def focused_window(process, previous_height=0):
         if focus in windows:
             geometry = subprocess.run(["xdotool", "getwindowgeometry", "--shell", focus],
                                       capture_output=True)
-            for row in geometry.stdout.splitlines():
-                if row.startswith(b"HEIGHT=") and (height := int(row[7:])) > previous_height:
-                    return height
+            fields = dict(row.split(b"=", 1) for row in geometry.stdout.splitlines())
+            if int(fields.get(b"HEIGHT", 0)) > previous_height:
+                return focus, int(fields[b"WIDTH"]), int(fields[b"HEIGHT"])
         time.sleep(0.025)
     raise AssertionError("Pinpass did not get X11 focus")
+
+
+def focused_window(process, previous_height=0):
+    return focused_geometry(process, previous_height)[2]
 
 
 def key(*keys):
@@ -87,6 +93,71 @@ def get_data(helper):
         result += unquote_to_bytes(reply[2:])
     assert reply == b"OK", reply
     return result
+
+
+@contextmanager
+def xsettings_dpi(dpi):
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.restype = x11.XInternAtom.restype = ctypes.c_ulong
+    display = ctypes.c_void_p(x11.XOpenDisplay(None))
+    assert display, "Could not open the test display"
+    root = ctypes.c_ulong(x11.XDefaultRootWindow(display))
+    selection = ctypes.c_ulong(x11.XInternAtom(display, b"_XSETTINGS_S0", 0))
+    property_atom = ctypes.c_ulong(x11.XInternAtom(display, b"_XSETTINGS_SETTINGS", 0))
+    # A big-endian settings property with one fixed-point DPI integer.
+    data = struct.pack(">B3xIIBxH8sIi", 1, 1, 1, 0, 7, b"Xft/DPI", 1, int(dpi * 1024))
+    try:
+        x11.XChangeProperty(display, root, property_atom, property_atom, 8, 0, data, len(data))
+        x11.XSetSelectionOwner(display, selection, root, ctypes.c_ulong(0))
+        x11.XSync(display, 0)
+        yield
+    finally:
+        x11.XSetSelectionOwner(display, selection, ctypes.c_ulong(0), ctypes.c_ulong(0))
+        x11.XDeleteProperty(display, root, property_atom)
+        x11.XCloseDisplay(display)
+
+
+def dpi_scaling():
+    screen_width, screen_height = map(int, run("xdotool", "getdisplaygeometry").stdout.split())
+    with subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as helper:
+        assert line(helper).startswith(b"OK")
+
+        def confirm(expected_width, scale):
+            helper.stdin.write(b"CONFIRM\n")
+            window, width, height = focused_geometry(helper)
+            assert width == expected_width, (width, expected_width)
+            assert height <= screen_height - 24, (height, screen_height)
+            run("xdotool", "mousemove", "--window", window,
+                str(width - round(50 * scale)), str(height - round(42 * scale)), "click", "1")
+            assert line(helper) == b"OK", "Click did not confirm the scaled prompt"
+            return height
+
+        try:
+            run("xrdb", "-remove")
+            normal_height = confirm(480, 1)
+            run("xrdb", "-load", input=b"Xft.dpi: 132.5\n")
+            fractional_height = confirm(663, 132.5 / 96)
+            assert abs(fractional_height - normal_height * 132.5 / 96) <= 4
+            with xsettings_dpi(192):
+                double_height = confirm(960, 2)
+                assert abs(double_height - normal_height * 2) <= 4
+            with xsettings_dpi(-1):
+                confirm(663, 132.5 / 96)
+            run("xrdb", "-load", input=b"Xft.dpi: nan\n")
+            assert confirm(480, 1) == normal_height
+            run("xrdb", "-load", input=b"Xft.dpi: 384\n")
+            max_width = screen_width - 24
+            if max_width >= 1920:
+                quadruple_height = confirm(1920, 4)
+                assert abs(quadruple_height - normal_height * 4) <= 6
+            else:
+                confirm(max_width, max_width / 320)
+            send(helper, b"BYE")
+            assert helper.wait(timeout=5) == 0
+        finally:
+            run("xrdb", "-remove")
 
 
 def editing(helper):
@@ -252,8 +323,9 @@ with tempfile.TemporaryDirectory(prefix="pinpass-test-", dir="/tmp") as temp:
     try:
         run(BINARY, "--doctor")
         run("xmodmap", "-e", "keycode 135 = eacute")
+        dpi_scaling()
         protocol()
         signing(root, env)
-        print("Assuan and disposable Git signing passed")
+        print("X11 DPI scaling, Assuan, and disposable Git signing passed")
     finally:
         run("gpgconf", "--kill", "gpg-agent", env=env)
