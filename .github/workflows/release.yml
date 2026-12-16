@@ -54,9 +54,16 @@ jobs:
           persist-credentials: false
       - name: Build and verify static executable
         run: |
+          # Both registries serve the same Alpine 3.23 multi-architecture image.
+          digest=sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+          image="docker.io/library/alpine@$digest"
+          if ! docker pull "$image"; then
+            image="mirror.gcr.io/library/alpine@$digest"
+            docker pull "$image"
+          fi
           mkdir -p dist
-          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
-            alpine:3.23 sh /src/tools/build-release.sh "$TAG" /out
+          docker run --rm --pull=never -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
+            "$image" sh /src/tools/build-release.sh "$TAG" /out
       - name: Test Assuan and signing against GnuPG
         env:
           ARCH: ${{ matrix.arch }}
